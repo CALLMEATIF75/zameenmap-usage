@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZameenMap — Usage Log</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f1ea;color:#1f2937;font-size:15px;line-height:1.45}
+  header{background:#14532d;color:#fff;padding:16px 16px 14px}
+  header h1{margin:0;font-size:20px;line-height:1.2}
+  header p{margin:4px 0 0;font-size:13px;opacity:.85}
+  main{max-width:960px;margin:0 auto;padding:16px 12px 32px}
+  .card{background:#fff;border:1px solid #e2ddd2;border-radius:10px;padding:18px 16px}
+  .gate{max-width:360px;margin:32px auto 0;text-align:center}
+  .gate h2{margin:0 0 6px;font-size:18px}
+  .gate p{margin:0 0 14px;color:#6b7280;font-size:14px}
+  input[type=password]{width:100%;font-size:18px;letter-spacing:6px;text-align:center;padding:10px;border:1px solid #cbd5e1;border-radius:8px}
+  button{font-size:15px;padding:9px 16px;border:0;border-radius:8px;background:#14532d;color:#fff;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  button.secondary{background:#e5e7eb;color:#1f2937}
+  .gate button{width:100%;margin-top:12px}
+  .err{display:none;color:#b91c1c;font-size:14px;margin-top:10px}
+  .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+  .controls select{font-size:14px;padding:8px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;max-width:180px}
+  .controls .spacer{flex:1}
+  #status{font-size:13px;color:#6b7280;margin:0 0 10px}
+  #status.error{color:#b91c1c}
+  .tablewrap{overflow-x:auto;background:#fff;border:1px solid #e2ddd2;border-radius:10px}
+  table{border-collapse:collapse;width:100%;min-width:760px;font-size:14px}
+  th,td{padding:8px 10px;text-align:left;border-bottom:1px solid #eee9dd;vertical-align:top}
+  th{background:#f8f6f0;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280;position:sticky;top:0}
+  tr:last-child td{border-bottom:0}
+  td small{color:#6b7280}
+  td .dev{cursor:pointer;text-decoration:underline dotted}
+  td .gps a{color:#14532d;white-space:nowrap}
+  .empty{padding:18px;text-align:center;color:#6b7280}
+  .privacy{font-size:13px;color:#6b7280;margin:14px 2px 0}
+  #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2937;color:#fff;padding:10px 16px;border-radius:8px;font-size:14px;display:none;max-width:90vw;text-align:center}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>ZameenMap — Usage Log</h1>
+  <p>Who is using the map, and what they are doing</p>
+</header>
+<main>
+  <section id="gate" class="card gate">
+    <h2>Enter PIN</h2>
+    <p>Same PIN as the map&rsquo;s Land Records.</p>
+    <input type="password" id="pinInput" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="••••">
+    <button id="pinBtn" type="button">Unlock</button>
+    <div id="pinErr" class="err">Wrong PIN — try again.</div>
+  </section>
+
+  <section id="main" hidden>
+    <div class="controls">
+      <select id="devFilter" aria-label="Filter by device"></select>
+      <select id="vilFilter" aria-label="Filter by village"></select>
+      <button id="refreshBtn" type="button">Refresh</button>
+      <span class="spacer"></span>
+      <button id="lockBtn" type="button" class="secondary">Lock</button>
+    </div>
+    <p id="status">Loading&hellip;</p>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Time</th><th>Device</th><th>Village</th><th>Murabba &middot; Qila</th><th>Action</th><th>Detail</th><th>GPS</th><th>IP</th></tr></thead>
+        <tbody id="eventsBody"></tbody>
+      </table>
+    </div>
+    <p class="privacy">Usage of this map is logged for the Numberdar&rsquo;s record. No name or phone number is recorded.</p>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+(function(){
+  'use strict';
+  /* ===== config (same backend as the map app v7.36) =====
+     The token is a casual gate — it also sits in the map's public source.
+     The real protection is that the log lives in the owner's private Sheet.
+     This viewer is READ-ONLY: it only GETs events. It never sends data,
+     never logs its own opens, never asks for location. */
+  var ENDPOINT='https://script.google.com/macros/s/AKfycbyhJuthxvDXFhBwUuVGXVprvX6mXU2HcMFDVYvO6g9kirUgl8pqlSOfdF5eX1YTnmvI/exec';
+  var TOKEN='499f8d6280e9b9b3aa5e57043d15db43';
+  var PIN_HASH='150ee9ca45eb445d2205b613815c975b46e0d8addfc7e6c4023ef3a666db9e25';
+  var KNOWN_KEY='zameenmap_known_devices_v1';
+  var PIN_KEY='c130pin';
+  var LIMIT=100, REFRESH_MS=60000, FETCH_TIMEOUT_MS=10000;
+
+  /* ===== SHA-256 (copied from the map app — crypto.subtle, sync fallback) ===== */
+  function sha256Sync(ascii){
+    function rr(v,a){ return (v>>>a)|(v<<(32-a)); }
+    var maxWord=Math.pow(2,32), i, j, result='';
+    var words=[], asciiBitLength=ascii.length*8;
+    var hash=sha256Sync.h=sha256Sync.h||[], k=sha256Sync.k=sha256Sync.k||[];
+    var primeCounter=k.length, isComposite={};
+    for(var candidate=2; primeCounter<64; candidate++){
+      if(!isComposite[candidate]){
+        for(i=0;i<313;i+=candidate) isComposite[i]=candidate;
+        hash[primeCounter]=(Math.pow(candidate,.5)*maxWord)|0;
+        k[primeCounter++]=(Math.pow(candidate,1/3)*maxWord)|0;
+      }
+    }
+    ascii+='\x80';
+    while(ascii.length%64-56) ascii+='\x00';
+    for(i=0;i<ascii.length;i++){
+      var ch=ascii.charCodeAt(i); if(ch>>8) return ''; /* PIN sirf digits hai */
+      words[i>>2]|=ch<<((3-i)%4)*8;
+    }
+    words[words.length]=((asciiBitLength/maxWord)|0);
+    words[words.length]=(asciiBitLength|0);
+    for(j=0;j<words.length;){
+      var w=words.slice(j,j+=16), oldHash=hash;
+      hash=hash.slice(0,8);
+      for(i=0;i<64;i++){
+        var w15=w[i-15], w2=w[i-2], a=hash[0], e=hash[4];
+        var temp1=hash[7]
+          +(rr(e,6)^rr(e,11)^rr(e,25))
+          +((e&hash[5])^((~e)&hash[6]))
+          +k[i]
+          +(w[i]=(i<16)? w[i] : (
+              w[i-16]
+              +(rr(w15,7)^rr(w15,18)^(w15>>>3))
+              +w[i-7]
+              +(rr(w2,17)^rr(w2,19)^(w2>>>10))
+            )|0);
+        var temp2=(rr(a,2)^rr(a,13)^rr(a,22))+((a&hash[1])^(a&hash[2])^(hash[1]&hash[2]));
+        hash=[(temp1+temp2)|0].concat(hash);
+        hash[4]=(hash[4]+temp1)|0;
+      }
+      for(i=0;i<8;i++) hash[i]=(hash[i]+oldHash[i])|0;
+    }
+    for(i=0;i<8;i++) for(j=3;j+1;j--){
+      var b=(hash[i]>>(j*8))&255;
+      result+=((b<16)?'0':'')+b.toString(16);
+    }
+    return result;
+  }
+  function hashPin(str){
+    if(window.crypto && crypto.subtle && crypto.subtle.digest){
+      return crypto.subtle.digest('SHA-256', new TextEncoder().encode(str)).then(function(buf){
+        return Array.prototype.map.call(new Uint8Array(buf), function(x){ return ('0'+x.toString(16)).slice(-2); }).join('');
+      }).catch(function(){ return sha256Sync(str); });
+    }
+    return Promise.resolve(sha256Sync(str));
+  }
+
+  /* ===== small helpers ===== */
+  function $(id){ return document.getElementById(id); }
+  function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+  function lsGet(k){ try{ return window.localStorage.getItem(k); }catch(e){ return null; } }
+  function lsSet(k,v){ try{ window.localStorage.setItem(k,v); }catch(e){} }
+  function ssGet(k){ try{ return window.sessionStorage.getItem(k); }catch(e){ return null; } }
+  function ssSet(k,v){ try{ window.sessionStorage.setItem(k,v); }catch(e){} }
+  function ssDel(k){ try{ window.sessionStorage.removeItem(k); }catch(e){} }
+  function fmtTime(t){
+    try{
+      var d=new Date(t); if(isNaN(d.getTime())) return String(t||'');
+      return d.toLocaleString([], {day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'});
+    }catch(e){ return String(t||''); }
+  }
+  function toast(msg){
+    var t=$('toast'); if(!t) return;
+    t.textContent=msg; t.style.display='block';
+    setTimeout(function(){ t.style.display='none'; }, 2500);
+  }
+
+  /* ===== nicknames (same key as the map app — nicknames set in the map carry over) ===== */
+  function knownDevices(){ try{ var m=JSON.parse(lsGet(KNOWN_KEY)||'{}'); return (m&&typeof m==='object')?m:{}; }catch(e){ return {}; } }
+  function saveKnown(m){ lsSet(KNOWN_KEY, JSON.stringify(m)); }
+  function devName(id){ var m=knownDevices(); return m[id]||id; }
+  function setNick(id){
+    try{
+      var m=knownDevices();
+      var n=window.prompt('Name for this device (saved only on this phone):', m[id]||'');
+      if(n===null) return;
+      n=String(n).trim().slice(0,30);
+      if(n) m[id]=n; else delete m[id];
+      saveKnown(m); renderList();
+    }catch(e){}
+  }
+
+  /* ===== state ===== */
+  var unlocked=false, lastEvents=[], lastLoadedAt=null, refreshTimer=null, fetching=false;
+
+  /* ===== PIN gate ===== */
+  function showGate(){
+    unlocked=false; stopAuto();
+    $('gate').hidden=false; $('main').hidden=true;
+    var e=$('pinErr'); if(e) e.style.display='none';
+    var i=$('pinInput'); if(i){ i.value=''; }
+  }
+  function showMain(){
+    unlocked=true;
+    $('gate').hidden=true; $('main').hidden=false;
+    startAuto();
+  }
+  function submitPin(){
+    var v=(($('pinInput').value)||'').trim();
+    if(!v) return Promise.resolve(false);
+    return hashPin(v).then(function(h){
+      if(h===PIN_HASH){
+        ssSet(PIN_KEY,'1');
+        $('pinInput').value='';
+        showMain();
+        loadEvents();
+        return true;
+      }
+      /* Wrong PIN = toast only. Never logged, never sent anywhere. */
+      var e=$('pinErr'); if(e) e.style.display='block';
+      $('pinInput').value='';
+      return false;
+    });
+  }
+  function lockViewer(){
+    unlocked=false; ssDel(PIN_KEY);
+    lastEvents=[]; lastLoadedAt=null;
+    showGate();
+    toast('Locked');
+  }
+
+  /* ===== load events (READ-ONLY GET — the viewer never sends anything) ===== */
+  function fetchEvents(cb){
+    var url=ENDPOINT+'?token='+encodeURIComponent(TOKEN)+'&limit='+LIMIT;
+    try{
+      var ctl=null, timer=null;
+      if(window.AbortController){ ctl=new AbortController(); timer=setTimeout(function(){ try{ ctl.abort(); }catch(e){} }, FETCH_TIMEOUT_MS); }
+      fetch(url,{signal:ctl?ctl.signal:undefined})
+        .then(function(r){ if(timer) clearTimeout(timer); return r.json(); })
+        .then(function(j){ cb(j&&j.ok&&Array.isArray(j.events)?j.events:null); })
+        .catch(function(){ if(timer) clearTimeout(timer); cb(null); });
+    }catch(e){ cb(null); }
+  }
+  function loadEvents(){
+    if(fetching) return;
+    fetching=true;
+    var st=$('status');
+    if(st && !lastEvents.length){ st.className=''; st.textContent='Loading…'; }
+    fetchEvents(function(evs){
+      fetching=false;
+      if(evs){
+        lastEvents=evs.slice(0, LIMIT);
+        lastLoadedAt=new Date();
+        fillFilters(); renderList();
+      }else{
+        if(st){
+          st.className='error';
+          st.textContent=lastEvents.length
+            ? 'Could not reach the log — showing last loaded data. Tap Refresh to try again.'
+            : 'Could not reach the log — check the connection and tap Refresh.';
+        }
+      }
+    });
+  }
+
+  /* ===== filters + render ===== */
+  function fillFilters(){
+    try{
+      var devs={}, vils={};
+      lastEvents.forEach(function(ev){ if(ev.device) devs[ev.device]=1; if(ev.village) vils[ev.village]=1; });
+      var ds=$('devFilter'), vs=$('vilFilter');
+      if(ds){
+        var cur=ds.value;
+        ds.innerHTML='<option value="">All devices</option>'+Object.keys(devs).sort().map(function(id){
+          return '<option value="'+esc(id)+'"'+(id===cur?' selected':'')+'>'+esc(devName(id))+'</option>';
+        }).join('');
+      }
+      if(vs){
+        var curv=vs.value;
+        vs.innerHTML='<option value="">All villages</option>'+Object.keys(vils).sort().map(function(v){
+          return '<option value="'+esc(v)+'"'+(v===curv?' selected':'')+'>'+esc(v)+'</option>';
+        }).join('');
+      }
+    }catch(e){}
+  }
+  function filteredEvents(){
+    var devF='', vilF='';
+    var ds=$('devFilter'); if(ds) devF=ds.value||'';
+    var vs=$('vilFilter'); if(vs) vilF=vs.value||'';
+    return lastEvents.filter(function(ev){
+      if(devF&&ev.device!==devF) return false;
+      if(vilF&&ev.village!==vilF) return false;
+      return true;
+    });
+  }
+  function renderList(){
+    try{
+      var body=$('eventsBody'), st=$('status');
+      if(!body) return;
+      var rows=filteredEvents();
+      if(st){
+        st.className='';
+        st.textContent='Showing '+rows.length+' of '+lastEvents.length+' events'
+          +(lastLoadedAt?(' · Updated '+fmtTime(lastLoadedAt.toISOString())):'');
+      }
+      if(!lastEvents.length){
+        body.innerHTML='<tr><td colspan="8"><div class="empty">No events yet — events appear here once someone opens the map.</div></td></tr>';
+        return;
+      }
+      if(!rows.length){
+        body.innerHTML='<tr><td colspan="8"><div class="empty">No events match this filter yet.</div></td></tr>';
+        return;
+      }
+      body.innerHTML=rows.map(function(ev){
+        var mq=[ev.murabba||'', (ev.qila==null||ev.qila==='')?'':'Qila '+ev.qila].filter(function(x){ return x; }).join(' · ');
+        var hasGps=(ev.lat!=null&&ev.lat!==''&&ev.lng!=null&&ev.lng!=='');
+        var gps=hasGps
+          ? '<span class="gps"><a href="https://www.google.com/maps?q='+encodeURIComponent(ev.lat+','+ev.lng)+'" target="_blank" rel="noopener">'+esc(ev.lat+', '+ev.lng)+'</a></span>'
+          : '—';
+        var devId=ev.device||'—';
+        var nick=devName(devId);
+        var devCell='<span class="dev" data-dev="'+esc(devId)+'" title="Tap to rename">'+esc(nick)+'</span>'
+          +(nick!==devId?'<br><small>'+esc(devId)+'</small>':'');
+        return '<tr><td>'+esc(fmtTime(ev.time))+'</td><td>'+devCell+'</td><td>'+esc(ev.village||'—')+'</td><td>'+esc(mq||'—')+'</td><td>'+esc(ev.action||'')+'</td><td>'+esc(ev.detail||'—')+'</td><td>'+gps+'</td><td>'+esc(ev.ip||'—')+'</td></tr>';
+      }).join('');
+    }catch(e){}
+  }
+
+  /* ===== auto-refresh (only while unlocked; skipped while the tab is hidden) ===== */
+  function startAuto(){
+    stopAuto();
+    try{ refreshTimer=setInterval(function(){ if(unlocked && !document.hidden) loadEvents(); }, REFRESH_MS); }catch(e){}
+  }
+  function stopAuto(){
+    if(refreshTimer!==null){ try{ clearInterval(refreshTimer); }catch(e){} refreshTimer=null; }
+  }
+
+  /* ===== wire up ===== */
+  function init(){
+    var b=$('pinBtn'); if(b) b.addEventListener('click', function(){ submitPin(); });
+    var inp=$('pinInput'); if(inp) inp.addEventListener('keydown', function(e){ if(e.key==='Enter') submitPin(); });
+    var r=$('refreshBtn'); if(r) r.addEventListener('click', function(){ loadEvents(); });
+    var l=$('lockBtn'); if(l) l.addEventListener('click', function(){ lockViewer(); });
+    var ds=$('devFilter'); if(ds) ds.addEventListener('change', function(){ renderList(); });
+    var vs=$('vilFilter'); if(vs) vs.addEventListener('change', function(){ renderList(); });
+    var body=$('eventsBody');
+    if(body) body.addEventListener('click', function(e){
+      var t=e.target||e.srcElement;
+      while(t && t!==body){
+        if(t.className && String(t.className).indexOf('dev')!==-1 && t.getAttribute){
+          var id=t.getAttribute('data-dev');
+          if(id) setNick(id);
+          return;
+        }
+        t=t.parentNode;
+      }
+    });
+    try{ document.addEventListener('visibilitychange', function(){ if(!document.hidden && unlocked) loadEvents(); }); }catch(e){}
+    /* Same session behaviour as the map: an unlocked session stays unlocked on reload. */
+    if(ssGet(PIN_KEY)==='1'){ showMain(); loadEvents(); }
+  }
+  init();
+})();
+</script>
+</body>
+</html>
